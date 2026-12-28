@@ -1,5 +1,6 @@
 import {
   EventType,
+  RUN_CANCEL_REASON,
   StreamProcessor,
   SubagentBudget,
   chat,
@@ -627,6 +628,18 @@ export abstract class SessionTurn<
       operation.fail('failed', failure)
       this.publishFinished(operation)
       this.requeueWaitingSteers()
+    }
+    // Stop can land while recovery awaits a hook or holds this turn in
+    // the queue. Check the durable decision before starting any work.
+    if (turn.inputId && this.isAbortRequested(turn.inputId)) {
+      await this.settle({
+        inputId: turn.inputId,
+        operationId: operation.id,
+        outcome: 'aborted',
+      })
+      operation.fail('cancelled', new Error('Cancelled before it started.'))
+      this.publishFinished(operation)
+      return
     }
     // The next turn drops the messages that a revert hides.
     try {
@@ -1872,6 +1885,7 @@ export abstract class SessionTurn<
     if (
       operation.abortController.signal.aborted &&
       !this.logFailure &&
+      !interrupts?.length &&
       cutText !== ''
     ) {
       try {
@@ -2048,6 +2062,12 @@ export abstract class SessionTurn<
     // A failed log write can keep their records pending. Here they are used
     // up all the same.
     if (consumedResumed.length > 0) this.dropInterrupts(consumedResumed)
+    if (
+      !this.logFailure &&
+      operation.abortController.signal.reason === RUN_CANCEL_REASON
+    ) {
+      await this.closeAbortedWaits(operation.id)
+    }
     if (this.logFailure) {
       operation.fail('failed', this.logFailure)
     } else if (timedOut) {

@@ -418,7 +418,7 @@ export async function applyInput({
     case 'resolve':
       return session.resolve({ resume: input.resume, ...id })
     case 'cancel':
-      return session.cancel({ operationId: input.operationId, ...asUser })
+      return session.cancel({ operationId: input.operationId, ...id })
     // It runs no new code, so it needs no `expose` entry, like `cancel`. It
     // stores no input, so there is no sender to keep.
     case 'background':

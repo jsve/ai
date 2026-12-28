@@ -123,6 +123,20 @@ The tool pays 40 and the turn finishes. Two inputs answer waits:
 
 Both are inputs. An answer that reaches another instance waits in the log until the owner takes it. `host.submit` stores an answer for a thread that has no open session.
 
+## Stop the turn
+
+Decline an approval to skip that tool and let the model answer. To end the whole answer, call `view.cancel()`.
+
+For a wait with `turn: true`, call `session.cancel({ operationId: wait.runId })` on the server or `client.cancel({ operationId: wait.runId })` in the browser. Without an id, `cancel()` only stops a running turn.
+
+Once the session accepts the stop, it keeps the text and any results the server has received. It cancels the other calls, including any tool that still waits to run after approval. The session makes no more model calls for that turn. A prompt already in the queue can now run. You can also send a new prompt.
+
+The view sends the answers together when every tool and approval has an answer. If you stop sooner, the server marks unsent calls as cancelled, even if a tool already ran in the browser. Stop cannot undo what the tool did.
+
+You can stop a waiting turn this way when all its waits are approvals or client tools on the main turn. The session refuses other waits, including a child agent's wait or a handoff, with `unsupported_wait`.
+
+If the session accepts an approval first, `resolve` starts a new operation. While the view still shows the old wait, `view.cancel()` can stop the new operation if that view sent the approval. Cancelling that operation before the tool runs can leave the approval open. To end the answer, use the `runId` of the remaining wait.
+
 ## How a wait ends
 
 Each wait ends with one outcome:

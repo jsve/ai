@@ -915,6 +915,23 @@ describe('session view inputs', () => {
 })
 
 describe('session view interrupts', () => {
+  it('targets only the known continuation when approval wins before the next snapshot', async () => {
+    const cancel = vi.fn(
+      async ({ operationId } = { operationId: '' }): Promise<Receipt> =>
+        operationId === 'op-2'
+          ? accepted
+          : { status: 'rejected', inputId: 'stop', reason: 'busy' },
+    )
+    const { view } = await openView({
+      snapshot: () => waiting,
+      resolve: async () => ({ ...accepted, operationId: 'op-2' }),
+      cancel,
+    })
+    view.approveAll()
+    await view.cancel()
+    expect(cancel).toHaveBeenLastCalledWith({ operationId: 'op-2' })
+  })
+
   it('answers an approval with edited arguments and an input request in one resolve', async () => {
     const snapshot = vi.fn(() => sessionSnapshot())
     snapshot.mockReturnValueOnce(stopped)

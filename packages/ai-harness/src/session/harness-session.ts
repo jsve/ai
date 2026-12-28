@@ -1424,6 +1424,8 @@ export class SessionImpl<THarness extends AnyHarness = AnyHarness>
             ...settlement,
           })),
         )
+      if (input.abortRequested && operationId)
+        await this.closeAbortedWaits(operationId)
       const sent = input.input
       // The first model call of a turn saves its message, under the id of
       // its input. A user message after the turn started is its message too.

@@ -1,7 +1,7 @@
 // Browser-safe: runtime imports only from @tanstack/ai (also its
-// adapter-internals entry), @tanstack/store, ../types, ../media-ref, and
-// ./reduce (it also reads ../usage and ../log-records). Everything else is a
-// type.
+// adapter-internals entry), @tanstack/store, ../types, ../utils,
+// ../media-ref, and ./reduce (it also reads ../usage and ../log-records).
+// Everything else is a type.
 import {
   EventType,
   INTERRUPT_PAYLOAD_METADATA_KEY,
@@ -323,7 +323,11 @@ export interface SessionView {
    * ```
    */
   updateThreadSettings: (options: ConfigureOptions) => Promise<void>
-  /** Stop the running turn, or the operation `operationId`. */
+  /**
+   * Stop the running turn, or the operation `operationId`. While the turn
+   * waits for approval or a client tool, stop that turn. The server keeps
+   * only the results it has already received.
+   */
   cancel: (options?: CancelOptions) => Promise<void>
   /** Drop an input from `waitingInputs` before it runs. */
   cancelInput: (options: { inputId: string }) => Promise<void>
@@ -535,6 +539,8 @@ export function createSessionView(source: SessionViewSource) {
    * the interrupts of the turn.
    */
   let runWaits = new Map<string, PendingWait>()
+  /** The run of the turn that waits, as the last snapshot has it. */
+  let waitingRunId: string | undefined
   /** The waits of background runs whose answer is on its way. */
   const sending = new Set<string>()
   const chatTurns = new Set<string>()
@@ -559,6 +565,7 @@ export function createSessionView(source: SessionViewSource) {
   /** Replayed lead reasoning that waits for its model call. See `replayed`. */
   let held: Array<SessionEvent> = []
   let resolving = false
+  let continuation: Promise<Receipt> | undefined
   let disposed = false
 
   const get = () => internal.state
@@ -779,16 +786,35 @@ export function createSessionView(source: SessionViewSource) {
     )
     const resume = waiting.flatMap((item) => decisions.get(item.id) ?? [])
     if (resume.length < waiting.length) return
-    decisions.clear()
     resolving = true
+    decisions.clear()
     commit(withoutItems((item) => !runWaits.has(item)))
-    void source
-      .resolve({ resume })
-      .then(refused, fail)
-      .finally(() => {
-        resolving = false
-        refreshSnapshot()
-      })
+    continuation = source.resolve({ resume })
+    void continuation.then(refused, fail).finally(() => {
+      resolving = false
+      refreshSnapshot()
+    })
+  }
+  const cancel = async (options?: CancelOptions) => {
+    const pending =
+      !options?.operationId && waitingRunId ? continuation : undefined
+    const target =
+      !options?.operationId && waitingRunId
+        ? { ...options, operationId: waitingRunId }
+        : options
+    const receipt = await source.cancel(target)
+    // An answer can win before the next snapshot. Only follow the operation
+    // this view started. An untargeted retry could stop a later prompt.
+    if (
+      pending &&
+      receipt.status === 'rejected' &&
+      ['busy', 'not_running', 'no_pending_interrupts'].includes(receipt.reason)
+    ) {
+      const next = await pending.catch(() => undefined)
+      if (next?.operationId && next.operationId !== target?.operationId)
+        return source.cancel({ operationId: next.operationId })
+    }
+    return receipt
   }
   /** `payload` is a `ToolApprovalResolution`: a boolean or an object. */
   const decide = (id: string, payload: unknown) =>
@@ -907,6 +933,12 @@ export function createSessionView(source: SessionViewSource) {
         wait.turn ? [] : [[wait.waitId, wait] as const],
       ),
     )
+    const runId = snapshot.pendingWaits.find((wait) => wait.turn)?.runId
+    if (waitingRunId !== runId) {
+      continuation = undefined
+      decisions.clear()
+      waitingRunId = runId
+    }
     const before = get()
     const next = applySnapshot(before, snapshot, factory, { initial })
     // Drop staged answers for turn interrupts that are no longer open.
@@ -1086,7 +1118,10 @@ export function createSessionView(source: SessionViewSource) {
         event.name === HARNESS_EVENTS.operationFinished &&
         chatTurns.delete(operationId)
       // The resolve of an interrupt runs as a new chat turn.
-      if (isTurnEnd && value.status !== 'interrupted')
+      if (
+        (isTurnEnd && value.status !== 'interrupted') ||
+        (event.name === HARNESS_EVENTS.inputApplied && value.endedTurn === true)
+      )
         emit('turnEnd', { operationId })
       const isDescriptionChange =
         event.name === HARNESS_EVENTS.configChanged ||
@@ -1339,7 +1374,7 @@ export function createSessionView(source: SessionViewSource) {
           ? source.updateThreadSettings(options)
           : missing('configure'),
       ),
-    cancel: (options) => act(() => source.cancel(options)),
+    cancel: (options) => act(() => cancel(options)),
     cancelInput: ({ inputId }) =>
       act(() =>
         source.cancelInput

@@ -1,10 +1,25 @@
-import { RUN_CANCEL_REASON } from '@tanstack/ai'
+import {
+  EventType,
+  RUN_CANCEL_REASON,
+  isProviderExecutedToolCall,
+  normalizeToolResult,
+  validateJsonSchema,
+  withTanstackMetadata,
+} from '@tanstack/ai'
+import {
+  isApprovalReply,
+  tanstackMetadata,
+} from '@tanstack/ai/adapter-internals'
 import { changedEntry } from '../session-entry'
 import { OperationImpl } from '../operation'
 import { parseTraceparent } from '../observability'
 import { HARNESS_EVENTS, InputRejectedError } from '../types'
-import { timeOf } from '../waits'
+import { interruptOf, timeOf, waitKind } from '../waits'
+import { isRecord } from '../utils'
+import { INTERRUPTED_TOOL_RESULT } from '../resume'
 import {
+  CHAT_OPS,
+  toolCallOf,
   signInConnector,
   createInputId,
   customEvent,
@@ -16,8 +31,14 @@ import {
   loggedExtras,
 } from './helpers'
 import { SessionState } from './state'
-import type { InferSchemaType, ModelMessage, SchemaInput } from '@tanstack/ai'
+import type {
+  InferSchemaType,
+  Interrupt,
+  ModelMessage,
+  SchemaInput,
+} from '@tanstack/ai'
 import type { SessionIndexEntry } from '@tanstack/ai-persistence'
+import type { HarnessRecord } from '../log'
 import type { PluginSessionApi, Question } from '../commands'
 import type { AnyHarness, HarnessToolInput, HarnessToolsOf } from '../define'
 import type {
@@ -45,6 +66,35 @@ import type {
 } from './types'
 import type { Admission } from './inputs'
 import type { HeldPlugins } from './helpers'
+
+/** The transcript edit may copy old messages. Publish only new results. */
+type WaitingCancel = {
+  records: Array<HarnessRecord>
+  results: Array<ModelMessage>
+}
+
+function validOutput({ responseSchema }: Interrupt, output: unknown) {
+  return (
+    !(isRecord(responseSchema) || typeof responseSchema === 'boolean') ||
+    !validateJsonSchema(responseSchema, output ?? null).issues
+  )
+}
+
+function clientToolMessage(
+  toolCallId: string,
+  response: unknown,
+  error?: string,
+): ModelMessage {
+  return {
+    role: 'tool',
+    toolCallId,
+    content: normalizeToolResult(response ?? null),
+    ...(error !== undefined ? { error } : {}),
+    ...(typeof response === 'string'
+      ? { metadata: { tanstack: { toolResultKind: 'text' } } }
+      : {}),
+  }
+}
 
 /**
  * A layer of {@link HarnessSession}: prompt, steer, follow-up, continue, reset,
@@ -807,8 +857,217 @@ export abstract class SessionRequests<
     })
   }
 
+  /** Add the effects of cancelling a waiting turn to the cancel input. */
+  private prepareCancel(
+    operationId: string | undefined,
+    stop: WaitingCancel,
+    inputId?: string,
+  ): string | undefined {
+    const turn = this.interrupted
+    if (!turn || turn.runId !== operationId) return undefined
+    const { interrupts, runId } = turn
+    const { records } = stop
+    if (
+      (this.activeTurn && this.activeTurn.id !== runId) ||
+      this.queue.some((queued) => queued.answers?.runId === runId)
+    )
+      return 'busy'
+    // A child owns its own transcript and a handoff has a saved plan.
+    if (
+      turn.handoff ||
+      turn.routed?.root ||
+      interrupts.some(
+        (item) =>
+          item.subagentRunId !== undefined ||
+          !['client-tool', 'approval'].includes(waitKind(item)),
+      )
+    )
+      return 'unsupported_wait'
+
+    const responses = new Map<string, unknown>()
+    const waits = new Map(interrupts.map((item) => [item.id, item]))
+    const finished = new Map(this.writer.state.toolResults)
+    const at = Date.now()
+    const { inputs, started, thread } = this.writer.state
+    for (const logged of inputs.values()) {
+      const { input, status } = logged
+      const active = status === 'applied' && !logged.abortRequested
+      // On takeover neither the old prompt nor its resume may replay.
+      if (
+        active &&
+        ((input.op === 'resolve' &&
+          input.resume.some((item) => waits.has(item.interruptId))) ||
+          (logged.operationId === runId && CHAT_OPS.has(input.op)))
+      )
+        records.push({ type: 'harness.input.abort', inputId: logged.inputId })
+
+      // A browser result can already be durable in a resume, even before
+      // the old host ended the wait. An approval alone is never a result.
+      if (input.op !== 'resolve' || (!active && status !== 'settled')) continue
+      for (const item of input.resume) {
+        if (item.status !== 'resolved') continue
+        const saved = thread.interrupts.get(item.interruptId)
+        const current = active ? waits.get(item.interruptId) : undefined
+        const wait =
+          current ??
+          (saved?.status === 'resolved' ? interruptOf(saved) : undefined)
+        if (!wait || waitKind(wait) !== 'client-tool') continue
+        const id = toolCallOf(wait)
+        if (!id || !started.has(id)) continue
+        const response = current ? item.payload : saved?.response
+        const error =
+          tanstackMetadata(item)?.state === 'output-error' &&
+          isRecord(response) &&
+          typeof response.error === 'string'
+            ? response.error
+            : undefined
+        if (current) {
+          if (error === undefined && !validOutput(current, response)) continue
+          responses.set(item.interruptId, response ?? null)
+        }
+        if (!this.writer.state.toolResults.has(id))
+          finished.set(id, clientToolMessage(id, response, error))
+      }
+    }
+    this.closeToolBatch(stop, finished, interrupts)
+    for (const id of waits.keys()) {
+      records.push({
+        type: 'harness.interrupt.end',
+        interruptId: id,
+        at,
+        ...(responses.has(id)
+          ? { status: 'resolved', response: responses.get(id) }
+          : { status: 'cancelled' }),
+      })
+    }
+    records.push(...this.interruptEndRecords(), {
+      type: 'harness.run.update',
+      runId,
+      patch: { status: 'aborted', finishedAt: at },
+    })
+    if (inputId !== undefined) {
+      records.push({
+        type: 'harness.input.applied',
+        inputId,
+        operationId: runId,
+        attempt: 1,
+      })
+    }
+    return undefined
+  }
+
+  /** Put one result next to each call, before any later messages. */
+  private closeToolBatch(
+    { records, results: add }: WaitingCancel,
+    finished: Map<string, ModelMessage>,
+    interrupts: ReadonlyArray<Interrupt>,
+  ) {
+    const { messages, started } = this.writer.state
+    // A held server tool has no wait of its own. Close the whole batch,
+    // keeping results that previous answers already put in the transcript.
+    const batch = messages.findLastIndex(
+      (m) => m.role === 'assistant' && m.toolCalls?.length,
+    )
+    if (batch < 0) return
+    // Reasoning and provider tools can split one answer into several messages.
+    let first = batch
+    while (messages[first - 1]?.role === 'assistant') first--
+    const calls = messages
+      .slice(first, batch + 1)
+      .flatMap((m) => m.toolCalls ?? [])
+    let end = batch + 1
+    while (messages[end]?.role === 'tool') end++
+    // Approval is permission to run, not the result of the browser call.
+    const prior = messages.slice(batch + 1, end)
+    const completed = prior.filter((message) => !isApprovalReply(message))
+    const answered = new Set(completed.map((m) => m.toolCallId))
+    const note = this.harness.durability?.interruptedToolResult
+    const error = 'Tool execution cancelled'
+    for (const call of calls) {
+      if (isProviderExecutedToolCall(call) || answered.has(call.id)) continue
+      const result = finished.get(call.id)
+      if (result) {
+        add.push(result)
+        continue
+      }
+      // A server call that started on a lost host may have taken effect.
+      const interrupted =
+        started.has(call.id) &&
+        !interrupts.some(
+          (item) =>
+            waitKind(item) === 'client-tool' && toolCallOf(item) === call.id,
+        )
+      add.push({
+        role: 'tool',
+        toolCallId: call.id,
+        ...(interrupted
+          ? {
+              content: note ?? JSON.stringify(INTERRUPTED_TOOL_RESULT),
+              error: note ?? INTERRUPTED_TOOL_RESULT.note,
+            }
+          : {
+              content: normalizeToolResult({ error }),
+              error,
+              metadata: {
+                tanstack: { toolResultOutcome: 'cancelled' as const },
+              },
+            }),
+      })
+    }
+    if (add.length) {
+      const replace = completed.length !== prior.length
+      records.push({
+        type: 'harness.transcript',
+        keep: replace ? batch + 1 : end,
+        add: [...(replace ? completed : []), ...add, ...messages.slice(end)],
+      })
+    }
+  }
+
+  /** A running turn can open waits while its abort request is being saved. */
+  protected async closeAbortedWaits(operationId: string) {
+    if (this.interrupted?.runId !== operationId) return
+    const stop: WaitingCancel = { records: [], results: [] }
+    if (this.prepareCancel(operationId, stop)) return
+    await this.writer.append(stop.records)
+    this.publishCancelledWaits(operationId, stop.results)
+  }
+
+  private publishCancelledWaits(
+    operationId: string,
+    results: Array<ModelMessage>,
+  ) {
+    this.interrupted = undefined
+    this.armSchedules()
+    if (this.activeTurn?.id === operationId)
+      this.activeTurn.abortController.abort(RUN_CANCEL_REASON)
+    for (const message of results) {
+      if (!message.toolCallId) continue
+      const event = {
+        type: EventType.TOOL_CALL_RESULT as const,
+        timestamp: Date.now(),
+        toolCallId: message.toolCallId,
+        messageId: message.toolCallId,
+        role: 'tool' as const,
+        content:
+          typeof message.content === 'string'
+            ? message.content
+            : JSON.stringify(message.content),
+        metadata: message.metadata,
+      }
+      this.feed.publish(
+        operationId,
+        message.error === undefined
+          ? event
+          : withTanstackMetadata(event, { state: 'output-error' }),
+      )
+    }
+  }
+
   /**
-   * Stop the operation `operationId`, or the running turn without it. A turn
+   * Stop the operation `operationId`, or the running turn without it. Pass
+   * the run id of a pending approval or client tool to end the whole answer
+   * without starting any remaining tools or calling the model. A turn
    * that waits in the queue never runs. Refused with `'not_running'` when
    * nothing runs or the operation ended. `inputId` means the same as in
    * `send`: a second cancel with the same id is a duplicate. `user` is
@@ -820,18 +1079,63 @@ export abstract class SessionRequests<
    * await session.cancel({ operationId: turn.id })
    * ```
    */
-  async cancel(
-    options?: CancelOptions & { inputId?: string; user?: HarnessUser },
+  cancel(options?: CancelOptions & { user?: HarnessUser }): Promise<Receipt> {
+    return this.admitting(() => this.applyCancel(options))
+  }
+
+  private async applyCancel(
+    options?: CancelOptions & { user?: HarnessUser },
   ): Promise<Receipt> {
+    const stop: WaitingCancel = { records: [], results: [] }
     const inputId = options?.inputId ?? createInputId()
+    // Agent groups cancel their children together. Only calls that can
+    // target an interrupted turn need to queue behind a resolve.
+    const known = options?.operationId
+      ? this.operations.get(options.operationId)
+      : undefined
+    const mayStopWait =
+      options?.operationId &&
+      (!known ||
+        (known.kind === 'chat' &&
+          (known.isSettled() ||
+            this.interrupted?.runId === options.operationId)))
     const { admission, input } = await this.accept(
       inputId,
-      { op: 'cancel', operationId: options?.operationId },
+      {
+        op: 'cancel',
+        operationId: options?.operationId,
+      },
       this.actor(options?.user),
+      // Decide in the same order as resolve. The input and all its effects
+      // land together, so no recovery can run the remaining tools.
+      mayStopWait
+        ? {
+            records: stop.records,
+            rejectIf: (accepted) =>
+              accepted.op === 'cancel'
+                ? this.prepareCancel(accepted.operationId, stop, inputId)
+                : undefined,
+          }
+        : undefined,
     )
     if (admission !== 'new') return this.duplicateReceipt(inputId, admission)
     // `acceptInput` can change the input.
     const { operationId } = input
+    if (operationId && stop.records.length) {
+      this.publishCancelledWaits(operationId, stop.results)
+      this.feed.publish(
+        operationId,
+        customEvent(HARNESS_EVENTS.inputApplied, {
+          inputId,
+          operationId,
+          // A live turn still sends its own operationFinished event.
+          ...(this.activeTurn?.id === operationId ? {} : { endedTurn: true }),
+        }),
+      )
+      // Release independent prompts held behind the waiting turn.
+      this.drain()
+      return this.keep({ inputId, operationId, status: 'accepted' })
+    }
     const target = operationId
       ? this.operations.get(operationId)
       : this.activeTurn
@@ -910,6 +1214,8 @@ export abstract class SessionRequests<
         await this.endQuestion(questionId, 'cancelled', new Error('Cancelled.'))
       }
       target.abortController.abort(RUN_CANCEL_REASON)
+      // The turn may have finished opening a wait during the abort write.
+      await this.closeAbortedWaits(target.id)
     }
     await this.markApplied(inputId, target.id)
     return { inputId, status: 'accepted', operationId: target.id }

@@ -282,7 +282,7 @@ export type HarnessInput = (
       /** The run whose agent code started this run. */
       parentRunId?: string
     }
-  | { op: 'cancel'; operationId?: string }
+  | ({ op: 'cancel' } & CancelOptions)
   /** Move a running tool call to the background. See `session.moveToolCallToBackground`. */
   | { op: 'background'; toolCallId?: string }
   | { op: 'cancelInput'; inputId: string }
@@ -438,9 +438,15 @@ export interface ResolveOptions {
   inputId?: string
 }
 
-/** What `cancel` takes. Without `operationId`, it stops the running turn. */
+/**
+ * What `cancel` takes. Without `operationId`, it stops the running turn. To
+ * stop a turn that waits for interrupts, `operationId` must be the `runId`
+ * of its waits.
+ */
 export interface CancelOptions {
   operationId?: string
+  /** An id you choose: a second call with the same id is a duplicate. */
+  inputId?: string
 }
 
 /** What `runCommand` takes: the plugin command `name`, and its `input`. */

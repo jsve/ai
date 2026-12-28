@@ -183,7 +183,8 @@ Change the session:
 
 Stop work:
 
-- `view.cancel()`: cancels the running turn. `view.cancel({ operationId })` cancels one operation, for example a background agent.
+- `view.cancel()` stops the running turn. It also [stops a turn that waits](./waits#stop-the-turn) for an approval or a client tool. The server marks any client tool whose result it has yet to receive as cancelled.
+- To stop one operation, such as a background agent, use `view.cancel({ operationId })`.
 - `view.cancelInput({ inputId })`: drops a message from `waitingInputs` before it runs. `view.changeInputDelivery({ inputId, delivery: 'steer' })` moves it into the running turn instead.
 - `view.dispose()`: stops the view when your screen closes, and aborts active event, snapshot, transcript, and describe reads. After that, each action throws an error.
 
